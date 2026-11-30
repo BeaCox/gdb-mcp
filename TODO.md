@@ -1,6 +1,6 @@
 # Roadmap
 
-Reviewed 2026-11-30. Current released version: `0.6.0`.
+Reviewed 2026-11-30. Current released version: `0.6.1`.
 
 The `0.6.0` release is shipped. This roadmap tracks only work that has
 not shipped yet, grouped by delivery horizon. Version headings are planning

@@ -38,7 +38,7 @@ pipx upgrade beacox-gdb-mcp
 ### Tagged Git Snapshot
 
 ```bash
-uvx --from git+https://github.com/BeaCox/gdb-mcp.git@v0.6.0 gdb-mcp --version
+uvx --from git+https://github.com/BeaCox/gdb-mcp.git@v0.6.1 gdb-mcp --version
 ```
 
 ### Local Development Checkout
@@ -55,14 +55,14 @@ Both marketplace manifests pin the exact released wheel from PyPI:
 ### Claude Code
 
 ```bash
-claude plugin marketplace add BeaCox/gdb-mcp@v0.6.0
+claude plugin marketplace add BeaCox/gdb-mcp@v0.6.1
 claude plugin install gdb-mcp@beacox --scope user
 ```
 
 ### Codex
 
 ```bash
-codex plugin marketplace add BeaCox/gdb-mcp --ref v0.6.0
+codex plugin marketplace add BeaCox/gdb-mcp --ref v0.6.1
 codex plugin add gdb-mcp@beacox
 ```
 

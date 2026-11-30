@@ -13,7 +13,7 @@
         python = pkgs.python312;
         gdbMcp = python.pkgs.buildPythonApplication {
           pname = "beacox-gdb-mcp";
-          version = "0.6.0";
+          version = "0.6.1";
           pyproject = true;
 
           src = ./.;

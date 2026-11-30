@@ -1,7 +1,7 @@
 {
   "name": "gdb-mcp",
   "distribution": "beacox-gdb-mcp",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Multi-session Model Context Protocol server for GDB and gdbserver.",
   "repository": "https://github.com/BeaCox/gdb-mcp",
   "homepage": "https://github.com/BeaCox/gdb-mcp",
@@ -33,7 +33,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "beacox-gdb-mcp==0.6.0",
+        "beacox-gdb-mcp==0.6.1",
         "gdb-mcp"
       ]
     },
@@ -48,7 +48,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/BeaCox/gdb-mcp.git@v0.6.0",
+        "git+https://github.com/BeaCox/gdb-mcp.git@v0.6.1",
         "gdb-mcp"
       ]
     }
@@ -58,7 +58,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "beacox-gdb-mcp==0.6.0",
+        "beacox-gdb-mcp==0.6.1",
         "gdb-mcp"
       ]
     }

@@ -4,6 +4,29 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-11-30
+
+### Fixed
+
+- Use GDB/MI `-break-commands` in `gdb_breakpoint_commands` instead of multi-line CLI `commands ... end` (which hung live GDB at `>`), and parse brace-enclosed MI value lists such as `script={"silent","continue"}` in `gdb_mcp.mi`.
+- Parse full untruncated `readelf` stdout in `gdb_checksec`, `gdb_elf_info`, `gdb_got`, and `gdb_binary_summary` while keeping returned raw payloads bounded.
+- Unwrap `BreakpointTable.body` `bkpt` entries and handle exited sessions in `gdb_export_session_bundle`.
+- Query the selected stack frame for `gdb_frame_variables(mode="args")` and fix `summary` mode `variable_count` across `locals`, `args`, and `all`.
+- Cast paginated `gdb_read_memory` addresses with `(char *)` so typed pointers advance by byte offsets.
+- Increase the lazy stdio proxy `StreamReader` line buffer to 16 MiB so requests larger than 64 KiB succeed.
+- Close safe-mode expression bypasses in `gdb_set_breakpoint`, `gdb_disassemble`, and `gdb_source`, while allowing `sizeof`/`alignof`/`typeof`, C/C++ type casts, and quoted literals in `_require_read_expression`.
+- Classify OS `PermissionError` as `permission_denied` instead of `policy_denied`.
+- Delegate `gdb_close_idle_sessions` to `SessionManager.prune_idle()` so busy sessions are preserved.
+- Avoid leaking `GDB_MCP_TOOL_PROFILE=full` to spawned backends when `--tools` is passed without `--tool-profile`, and forward `GDB_MCP_LOG_LEVEL` in `gdb_mcp.lazy`.
+- Shield `CancelScope` cleanup on cancellation across session/process teardown, isolate `rr` and `readelf` in process groups, quote `core_path` in `gdb_load_core`, clear args on `gdb_run(..., args=[])`, forward `Context` progress in `gdb_run_and_context` / `gdb_continue_and_context`, and snapshot-bind paginated collections to `session.pagination_version`.
+
+### Added / Changed
+
+- Add `--http-auth-token` / `GDB_MCP_HTTP_AUTH_TOKEN` Bearer auth forwarding and a 300s read timeout for Streamable HTTP `--backend-url` proxy connections.
+- Run the container image as non-root user `gdbmcp` in `Dockerfile`.
+- Commit the MCP contract baseline snapshot (`tests/fixtures/mcp_contract.json`) and enforce `scripts/check_mcp_contract.py --check` in `make check` / CI.
+- Replace Gemini CLI support with Antigravity (`agy`) and make client configuration docs client-neutral.
+
 ## [0.6.0] - 2026-11-26
 
 ### Changed

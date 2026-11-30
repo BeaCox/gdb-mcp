@@ -35,7 +35,7 @@ VS Code `servers` syntax):
 
 If running ephemerally via `uvx` instead of a persistent install, use
 `uvx --from beacox-gdb-mcp gdb-mcp` (or pin a Git snapshot with
-`uvx --from git+https://github.com/BeaCox/gdb-mcp.git@v0.6.0 gdb-mcp`).
+`uvx --from git+https://github.com/BeaCox/gdb-mcp.git@v0.6.1 gdb-mcp`).
 
 `gdb-mcp` is the client-facing lazy stdio proxy. The MCP client discovers tools
 at startup, and the full backend starts only when the first `gdb_*` tool is

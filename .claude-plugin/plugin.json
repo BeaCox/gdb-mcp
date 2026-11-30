@@ -1,6 +1,6 @@
 {
   "name": "gdb-mcp",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Multi-session GDB and gdbserver debugging through MCP.",
   "author": {
     "name": "BeaCox",
@@ -20,7 +20,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "beacox-gdb-mcp==0.6.0",
+        "beacox-gdb-mcp==0.6.1",
         "gdb-mcp"
       ]
     }

@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "beacox-gdb-mcp==0.6.0",
+        "beacox-gdb-mcp==0.6.1",
         "gdb-mcp"
       ]
     }
