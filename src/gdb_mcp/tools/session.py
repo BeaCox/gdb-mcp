@@ -1,5 +1,8 @@
 """Session lifecycle and gdbserver connection tools."""
 
+# Public debugger APIs intentionally expose numeric timeouts.
+# ruff: noqa: ASYNC109
+
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
+from anyio import CancelScope
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
@@ -385,7 +389,8 @@ async def gdb_connect_gdbserver(
             }
         return {"ok": result["ok"], "session": session.describe(), "command": result}
     except asyncio.CancelledError:
-        await close_created_session()
+        with CancelScope(shield=True):
+            await close_created_session()
         raise
     except Exception as exc:
         await close_created_session()
@@ -474,7 +479,8 @@ async def gdb_launch_gdbserver(
             "command": result,
         }
     except asyncio.CancelledError:
-        await cleanup_launch()
+        with CancelScope(shield=True):
+            await cleanup_launch()
         raise
     except Exception as exc:
         await cleanup_launch()

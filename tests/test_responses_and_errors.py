@@ -41,7 +41,7 @@ class ResponsesAndErrorsTests(unittest.TestCase):
             (SessionNotFound("Unknown GDB session: s1"), "session_not_found", False),
             (SessionLimitError("Session limit reached"), "session_limit_reached", True),
             (PolicyDeniedError("requires --unsafe"), "policy_denied", False),
-            (PermissionError("include_raw requires --unsafe"), "policy_denied", False),
+            (PermissionError("Operation not permitted"), "permission_denied", False),
             (GdbNotFound("GDB executable not found"), "dependency_not_found", False),
             (TimeoutError("Timed out after 5 seconds"), "timeout", True),
             (GdbMcpError("GDB session is closed"), "session_closed", False),
@@ -55,6 +55,8 @@ class ResponsesAndErrorsTests(unittest.TestCase):
                 self.assertEqual(payload["error_code"], expected_code)
                 self.assertEqual(payload["retryable"], expected_retryable)
                 self.assertEqual(payload["error_type"], type(exc).__name__)
+        perm_payload = error_response(PermissionError("Operation not permitted"))
+        self.assertNotIn("--unsafe", perm_payload.get("suggested_action", ""))
         self.assertTrue(cursor.startswith("gdb1."))
 
     def test_error_response_redacts_secrets(self) -> None:
@@ -68,11 +70,42 @@ class ResponsesAndErrorsTests(unittest.TestCase):
         self.assertIn("[REDACTED]", payload["error"])
 
     def test_read_expression_blocks_shift_assignments_and_allows_comparisons(self) -> None:
-        for bad in ("x <<= 1", "x >>= 2", "x = 1", "x += 1", "foo()", "a; b"):
+        for bad in (
+            "x <<= 1",
+            "x >>= 2",
+            "x = 1",
+            "x += 1",
+            "foo()",
+            "a; b",
+            "sizeof(foo())",
+            "(int)(foo())",
+            "(*fp)(1)",
+            "(fp)(1)",
+            "((void (*)())0x401000)()",
+            "arr[0](1)",
+            "'unterminated",
+            '"unterminated',
+        ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     _require_read_expression("expression", bad)
-        for good in ("x << 2", "x >> 1", "a <= b", "a >= b", "a == b", "a != b", "*((int*)$sp)"):
+        for good in (
+            "x << 2",
+            "x >> 1",
+            "a <= b",
+            "a >= b",
+            "a == b",
+            "a != b",
+            "*((int*)$sp)",
+            "sizeof(int)",
+            "sizeof(*ptr)",
+            "(int)(a + b)",
+            "*(int *)(ptr)",
+            "*(const unsigned long *)($sp + 8)",
+            "((struct node *)p)->next",
+            '"a=b"',
+            '"foo()"',
+        ):
             with self.subTest(good=good):
                 _require_read_expression("expression", good)
 

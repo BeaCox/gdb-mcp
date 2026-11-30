@@ -112,7 +112,7 @@ gdb-mcp config
 
 ## OCI Container (Includes `gdb`, `gdbserver`, and `rr`)
 
-Build locally from [Dockerfile](../Dockerfile) or pull the published image:
+Build locally from [Dockerfile](../Dockerfile):
 
 ```bash
 docker build -t gdb-mcp:local .
@@ -126,7 +126,7 @@ docker run -i --rm \
   --cap-add=SYS_PTRACE \
   --security-opt seccomp=unconfined \
   -v "$PWD:/work" -w /work \
-  ghcr.io/beacox/gdb-mcp
+  gdb-mcp:local
 ```
 
 ## Nix Flake

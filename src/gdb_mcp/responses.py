@@ -52,12 +52,19 @@ def classify_error(exc: Exception) -> tuple[str, bool, str | None]:
             "Close an unused session with gdb_close_session or gdb_close_idle_sessions.",
         )
 
-    if isinstance(exc, (PolicyDeniedError, PermissionError)):
+    if isinstance(exc, PolicyDeniedError):
         return (
             "policy_denied",
             False,
             "Restart gdb-mcp with --unsafe or GDB_MCP_ALLOW_UNSAFE=1 if this operation is "
             "approved.",
+        )
+
+    if isinstance(exc, PermissionError):
+        return (
+            "permission_denied",
+            False,
+            "Check OS file permissions, kernel.yama.ptrace_scope, or container CAP_SYS_PTRACE.",
         )
 
     if isinstance(exc, (GdbNotFound, FileNotFoundError)):

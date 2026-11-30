@@ -228,6 +228,47 @@ class CliTests(unittest.TestCase):
             "advanced:remote_target",
         )
 
+    def test_tools_without_profile_does_not_leak_full_profile_to_backend(self) -> None:
+        captured = {}
+
+        async def fake_run_stdio(backend):
+            captured["backend"] = backend
+
+        env_patch = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"GDB_MCP_TOOL_PROFILE", "GDB_MCP_TOOLS", "GDB_MCP_EXCLUDE_TOOLS"}
+        }
+        with patch.dict(os.environ, env_patch, clear=True), patch.object(
+            cli, "run_stdio", fake_run_stdio
+        ):
+            cli.main(["--tools", "gdb_status"])
+
+        backend = captured["backend"]
+        self.assertFalse(backend.tool_profile_explicit)
+        self.assertNotIn("GDB_MCP_TOOL_PROFILE", backend.env)
+        self.assertEqual(backend.env["GDB_MCP_TOOLS"], "gdb_status")
+
+    def test_http_auth_token_forwarded_to_backend_url_proxy(self) -> None:
+        captured = {}
+
+        async def fake_run_stdio(backend):
+            captured["backend"] = backend
+
+        with patch.object(cli, "run_stdio", fake_run_stdio):
+            cli.main(
+                [
+                    "--backend-url",
+                    "http://127.0.0.1:8000/mcp",
+                    "--http-auth-token",
+                    "secret-token",
+                ]
+            )
+
+        backend = captured["backend"]
+        self.assertEqual(backend.url, "http://127.0.0.1:8000/mcp")
+        self.assertEqual(backend.http_auth_token, "secret-token")
+
     def test_invalid_env_var_exits_with_code_2(self) -> None:
         with (
             patch.dict(os.environ, {"GDB_MCP_MAX_SESSIONS": "abc"}),

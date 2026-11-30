@@ -35,7 +35,7 @@ Tool discovery profiles:
 | `gdb_list_sessions` | Read | `core` | none | List active GDB sessions. |
 | `gdb_status` | Read | `core` | `session_id`* | Return one session's status. |
 | `gdb_close_session` | Execution | `core` | `session_id`* | Close a GDB session and any child gdbserver process. |
-| `gdb_close_idle_sessions` | Mutation | `advanced:diagnostics` | `max_idle_seconds` | Close live sessions idle for at least max_idle_seconds. |
+| `gdb_close_idle_sessions` | Mutation | `advanced:diagnostics` | `max_idle_seconds` | Close non-busy live sessions idle for at least max_idle_seconds. |
 
 ## Execution
 

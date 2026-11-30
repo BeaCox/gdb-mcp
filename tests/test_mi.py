@@ -59,6 +59,16 @@ class MIParserTests(unittest.TestCase):
         self.assertEqual(record.results["stack"][0]["frame"]["level"], "0")
         self.assertEqual(record.results["stack"][1]["frame"]["func"], "start")
 
+    def test_parse_brace_enclosed_value_list_in_breakpoint_script(self) -> None:
+        record = parse_mi_record(
+            '6^done,BreakpointTable={nr_rows="1",nr_cols="6",hdr=[],'
+            'body=[bkpt={number="1",type="breakpoint",disp="keep",enabled="y",'
+            'script={"silent","continue"},original-location="add"}]}'
+        )
+        self.assertEqual(record.record_class, "done")
+        bkpt = record.results["BreakpointTable"]["body"][0]["bkpt"]
+        self.assertEqual(bkpt["script"], ["silent", "continue"])
+
     def test_quote_cli_command(self) -> None:
         command = quote_cli_command('print "hi"')
         self.assertEqual(command, '-interpreter-exec console "print \\"hi\\""')

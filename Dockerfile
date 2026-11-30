@@ -12,6 +12,9 @@ WORKDIR /app
 COPY pyproject.toml README.md MANIFEST.in ./
 COPY src ./src
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir . \
+    && useradd --create-home --shell /usr/sbin/nologin gdbmcp
+
+USER gdbmcp
 
 ENTRYPOINT ["gdb-mcp"]

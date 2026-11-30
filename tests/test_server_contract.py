@@ -77,6 +77,7 @@ from gdb_mcp.server import (
     gdb_reverse_step,
     gdb_reverse_step_and_context,
     gdb_rr_record,
+    gdb_run,
     gdb_rva_info,
     gdb_search_memory,
     gdb_select_thread,
@@ -594,7 +595,7 @@ class ServerContractTests(unittest.TestCase):
                 page_size=8,
             )
             self.assertTrue(memory_page["ok"], memory_page)
-            self.assertEqual(memory_page["read_address"], "($sp)+8")
+            self.assertEqual(memory_page["read_address"], "((char *)($sp))+8")
             self.assertEqual(memory_page["requested_page_bytes"], 8)
             self.assertEqual(memory_page["pagination"]["page_start"], 8)
             self.assertEqual(memory_page["pagination"]["page_end"], 16)
@@ -1138,7 +1139,7 @@ class ServerContractTests(unittest.TestCase):
 
             commands = log_path.read_text(encoding="utf-8")
             self.assertIn("-target-attach 1234", commands)
-            self.assertIn('target core /tmp/core.sample', commands)
+            self.assertIn('target core \\"/tmp/core.sample\\"', commands)
             self.assertIn("signal 0", commands)
             self.assertIn('-data-evaluate-expression "value + 1"', commands)
             self.assertIn('print value + 1', commands)
@@ -1180,10 +1181,10 @@ class ServerContractTests(unittest.TestCase):
             self.assertIn("print puts(1)", commands)
             self.assertIn("set var value = 1", commands)
             self.assertIn('-data-write-memory-bytes "0x1000" 4142', commands)
-            self.assertIn("commands 1", commands)
+            self.assertIn('-break-commands 1 "silent" "continue"', commands)
             self.assertIn("-target-detach", commands)
             self.assertIn("kill", commands)
-            self.assertIn('target core /tmp/core with spaces', commands)
+            self.assertIn('target core \\"/tmp/core with spaces\\"', commands)
             self.assertIn("target record-full", commands)
             self.assertIn("info record", commands)
             self.assertIn("reverse-continue", commands)
@@ -1333,6 +1334,248 @@ class ServerContractTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertGreaterEqual(result["closed_count"], 1)
         self.assertIn(session.session_id, str(result["closed"]))
+
+    def test_close_idle_sessions_skips_busy_session(self) -> None:
+        asyncio.run(self._test_close_idle_sessions_skips_busy_session())
+
+    async def _test_close_idle_sessions_skips_busy_session(self) -> None:
+        fake_gdb = Path(__file__).parent / "fixtures" / "fake_gdb.py"
+        fake_gdb.chmod(0o755)
+        idle_session = await manager.create(gdb_path=str(fake_gdb))
+        busy_session = await manager.create(gdb_path=str(fake_gdb))
+        busy_session.state = "running"
+        try:
+            result = await gdb_close_idle_sessions(max_idle_seconds=0)
+            self.assertTrue(result["ok"], result)
+            closed_ids = {
+                item["session"]["session_id"] for item in result["closed"]
+            }
+            self.assertIn(idle_session.session_id, closed_ids)
+            self.assertNotIn(busy_session.session_id, closed_ids)
+            remaining_ids = {s["session_id"] for s in await manager.list()}
+            self.assertIn(busy_session.session_id, remaining_ids)
+        finally:
+            busy_session.state = "ready"
+            await manager.close_all()
+
+    def test_export_session_bundle_unwraps_breakpoints_and_handles_exited_session(self) -> None:
+        asyncio.run(self._test_export_session_bundle_unwraps_breakpoints())
+
+    async def _test_export_session_bundle_unwraps_breakpoints(self) -> None:
+        fake_gdb = Path(__file__).parent / "fixtures" / "fake_gdb.py"
+        fake_gdb.chmod(0o755)
+        session = await manager.create(gdb_path=str(fake_gdb))
+        try:
+            async def fake_execute(cmd: str, **kwargs: object) -> CommandResult:
+                if cmd == "-break-list":
+                    return CommandResult(
+                        command=cmd,
+                        records=[],
+                        result_record=MIRecord(
+                            kind="result",
+                            raw="1^done",
+                            record_class="done",
+                            results={
+                                "BreakpointTable": {
+                                    "body": [
+                                        {
+                                            "bkpt": {
+                                                "number": "1",
+                                                "type": "breakpoint",
+                                                "disp": "keep",
+                                                "enabled": "y",
+                                                "times": "2",
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        ),
+                    )
+                return CommandResult(command=cmd, records=[])
+
+            async def fake_version(_: str | None, *args: str) -> str | None:
+                return "GNU gdb (fixture)"
+
+            with (
+                patch.object(session, "execute", fake_execute),
+                patch("gdb_mcp.tools.diagnostics._version_for", fake_version),
+            ):
+                live_bundle = await gdb_export_session_bundle(session.session_id)
+            self.assertTrue(live_bundle["ok"], live_bundle)
+            bp_info = live_bundle["bundle"]["breakpoints"]
+            self.assertTrue(bp_info["available"])
+            self.assertEqual(bp_info["count"], 1)
+            self.assertEqual(
+                bp_info["breakpoints"][0],
+                {
+                    "number": "1",
+                    "type": "breakpoint",
+                    "enabled": "y",
+                    "disposition": "keep",
+                    "hit_count": "2",
+                },
+            )
+
+            await session.close()
+            with patch("gdb_mcp.tools.diagnostics._version_for", fake_version):
+                exited_bundle = await gdb_export_session_bundle(session.session_id)
+            self.assertTrue(exited_bundle["ok"], exited_bundle)
+            self.assertFalse(exited_bundle["bundle"]["breakpoints"]["available"])
+        finally:
+            await manager.close_all()
+
+    def test_gdb_run_empty_args_clears_arguments(self) -> None:
+        asyncio.run(self._test_gdb_run_empty_args_clears_arguments())
+
+    async def _test_gdb_run_empty_args_clears_arguments(self) -> None:
+        fake_gdb = Path(__file__).parent / "fixtures" / "fake_gdb.py"
+        fake_gdb.chmod(0o755)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "commands.log"
+            session = await manager.create(
+                gdb_path=str(fake_gdb),
+                args=["old_arg"],
+                env={"FAKE_GDB_LOG": str(log_path)},
+            )
+            try:
+                res = await gdb_run(session.session_id, args=[], timeout=0.2)
+                self.assertTrue(res["interrupted"], res)
+                self.assertEqual(session.args, [])
+            finally:
+                await manager.close_all()
+            commands = log_path.read_text(encoding="utf-8")
+            self.assertIn("-exec-arguments\n", commands)
+
+    def test_pagination_invalidates_after_state_mutation(self) -> None:
+        asyncio.run(self._test_pagination_invalidates_after_state_mutation())
+
+    async def _test_pagination_invalidates_after_state_mutation(self) -> None:
+        fake_gdb = Path(__file__).parent / "fixtures" / "fake_gdb.py"
+        fake_gdb.chmod(0o755)
+        session = await manager.create(
+            gdb_path=str(fake_gdb),
+            env={"FAKE_GDB_LARGE_OUTPUT": "1"},
+        )
+        try:
+            first_sym = await gdb_symbols(
+                session.session_id,
+                query="main",
+                page_size=2,
+                output="summary",
+            )
+            self.assertTrue(first_sym["ok"], first_sym)
+            session.invalidate_pagination()
+            stale_sym = await gdb_symbols(
+                session.session_id,
+                query="main",
+                page_size=2,
+                cursor=first_sym["pagination"]["next_cursor"],
+                output="summary",
+            )
+            self.assertFalse(stale_sym["ok"])
+            self.assertEqual(stale_sym["error_code"], "stale_cursor")
+
+            first_map = await gdb_vmmap_structured(
+                session.session_id,
+                page_size=1,
+                output="summary",
+            )
+            self.assertTrue(first_map["ok"], first_map)
+            session.invalidate_pagination()
+            stale_map = await gdb_vmmap_structured(
+                session.session_id,
+                page_size=1,
+                cursor=first_map["pagination"]["next_cursor"],
+                output="summary",
+            )
+            self.assertFalse(stale_map["ok"])
+            self.assertEqual(stale_map["error_code"], "stale_cursor")
+        finally:
+            await manager.close_all()
+
+    def test_safe_mode_rejects_disassemble_source_and_breakpoint_bypasses(self) -> None:
+        bad_calls = [
+            gdb_set_breakpoint("missing", 'main if system("id")'),
+            gdb_set_breakpoint("missing", "*puts(1)"),
+            gdb_disassemble("missing", start_address="puts(1)", end_address="0x10"),
+            gdb_disassemble("missing", location="puts(1)"),
+            gdb_source("missing", location="*puts(1)"),
+        ]
+        for coro in bad_calls:
+            res = asyncio.run(coro)
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(res["error_code"], "invalid_input")
+
+        async def check_allowed() -> None:
+            fake_gdb = Path(__file__).parent / "fixtures" / "fake_gdb.py"
+            fake_gdb.chmod(0o755)
+            session = await manager.create(gdb_path=str(fake_gdb))
+            try:
+                bp = await gdb_set_breakpoint(session.session_id, "compat::add(int, int)")
+                self.assertTrue(bp["ok"], bp)
+                dis = await gdb_disassemble(
+                    session.session_id,
+                    location="'compat::add(int, int)'",
+                )
+                self.assertTrue(dis["ok"], dis)
+            finally:
+                await manager.close_all()
+
+        asyncio.run(check_allowed())
+
+    def test_checksec_and_got_parse_untruncated_readelf_output(self) -> None:
+        asyncio.run(self._test_checksec_and_got_parse_untruncated_readelf_output())
+
+    async def _test_checksec_and_got_parse_untruncated_readelf_output(self) -> None:
+        previous = runtime_config.output_limit_chars
+        runtime_config.output_limit_chars = 10_000
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_readelf = Path(tmp) / "readelf"
+            fake_readelf.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "flag = sys.argv[2]\n"
+                "if flag == '-h':\n"
+                "    print('Type: DYN (Position-Independent Executable file)')\n"
+                "    print('Machine: Advanced Micro Devices X86-64')\n"
+                "elif flag == '-l':\n"
+                "    print('  GNU_STACK      0x0 0x0 0x0 0x0 0x0 RW 0x10')\n"
+                "    print('  GNU_RELRO      0x0 0x0 0x0 0x0 0x0 R  0x1')\n"
+                "elif flag == '-d':\n"
+                "    print(' 0x000000000000001e (FLAGS) BIND_NOW')\n"
+                "elif flag == '-s':\n"
+                "    for i in range(400):\n"
+                "        print(f'   {i}: 0000000000000000 0 FUNC GLOBAL DEFAULT 1 sym_{i}')\n"
+                "    print('   400: 0000000000000000 0 FUNC GLOBAL DEFAULT UND __stack_chk_fail')\n"
+                "elif flag == '-n':\n"
+                "    print('Build ID: deadbeef')\n"
+                "elif flag == '-r':\n"
+                "    for i in range(400):\n"
+                "        print(\n"
+                "            f'{0x4000 + i * 8:016x}  0000000100000007 '\n"
+                "            f'R_X86_64_JUMP_SLOT 0000000000000000 sym_{i} + 0'\n"
+                "        )\n"
+                "    print(\n"
+                "        '0000000000006000  0000000100000007 '\n"
+                "        'R_X86_64_JUMP_SLOT 0000000000000000 target_sym + 0'\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            fake_readelf.chmod(0o755)
+            try:
+                with patch("gdb_mcp.tools.elf.shutil.which", return_value=str(fake_readelf)):
+                    sec = await gdb_checksec(file_path="/tmp/large", output="raw")
+                    got = await gdb_got(file_path="/tmp/large", query="target_sym")
+            finally:
+                runtime_config.output_limit_chars = previous
+
+        self.assertTrue(sec["ok"], sec)
+        self.assertTrue(sec["security"]["canary"])
+        self.assertTrue(sec["commands"]["symbols"]["stdout_truncated"])
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["all_entry_count"], 1)
+        self.assertEqual(got["entries"][0]["symbol"], "target_sym")
 
 
 if __name__ == "__main__":

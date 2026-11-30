@@ -39,6 +39,7 @@ INSTRUCTIONS = (
     "gdb_list_sessions before creating a new session when the user refers to "
     "previous debugger state."
 )
+MAX_STDIO_MESSAGE_BYTES = 16 * 1024 * 1024
 
 
 async def list_proxy_tools(
@@ -115,6 +116,7 @@ class LazyBackend:
     env: dict[str, str] | None = None
     cwd: str | None = None
     url: str | None = None
+    http_auth_token: str | None = None
     startup_timeout: float = 30.0
     tool_profile: str = "full"
     tool_profile_explicit: bool = False
@@ -130,6 +132,7 @@ class LazyBackend:
     @classmethod
     def from_env(cls) -> LazyBackend:
         url = os.getenv("GDB_MCP_BACKEND_URL")
+        http_auth_token = os.getenv("GDB_MCP_HTTP_AUTH_TOKEN")
         command_env = os.getenv("GDB_MCP_BACKEND_COMMAND")
         args_env = os.getenv("GDB_MCP_BACKEND_ARGS")
         cwd = os.getenv("GDB_MCP_BACKEND_CWD")
@@ -160,6 +163,7 @@ class LazyBackend:
             env=_backend_subprocess_env(),
             cwd=cwd,
             url=url,
+            http_auth_token=http_auth_token,
             startup_timeout=timeout,
             tool_profile=selection.profile.canonical_name,
             tool_profile_explicit=selection.profile_explicit,
@@ -211,7 +215,14 @@ class LazyBackend:
         if stop_event is not None:
             stop_event.set()
         if owner_task is not None:
-            await owner_task
+            try:
+                await owner_task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+            except Exception:
+                pass
 
     async def _run_backend_owner(
         self,
@@ -224,8 +235,20 @@ class LazyBackend:
             if self.url:
                 import httpx2
 
+                headers: dict[str, str] = {}
+                if self.http_auth_token is not None:
+                    token = self.http_auth_token.strip()
+                    if not token or "\r" in token or "\n" in token:
+                        raise ValueError(
+                            "HTTP bearer token must be a non-empty single-line secret"
+                        )
+                    headers["Authorization"] = f"Bearer {token}"
+
                 http_client = await stack.enter_async_context(
-                    httpx2.AsyncClient(timeout=self.startup_timeout)
+                    httpx2.AsyncClient(
+                        headers=headers,
+                        timeout=httpx2.Timeout(300.0, connect=self.startup_timeout),
+                    )
                 )
                 read, write = await stack.enter_async_context(
                     streamable_http_client(self.url, http_client=http_client)
@@ -374,7 +397,7 @@ async def _run_raw_stdio_proxy(backend: LazyBackend) -> None:
     stdin_reader: asyncio.StreamReader | None = None
     stdin_transport: asyncio.ReadTransport | None = None
     try:
-        reader = asyncio.StreamReader()
+        reader = asyncio.StreamReader(limit=MAX_STDIO_MESSAGE_BYTES)
         protocol = asyncio.StreamReaderProtocol(reader)
         stdin_transport, _ = await loop.connect_read_pipe(
             lambda: protocol,
@@ -610,6 +633,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Connect to an existing Streamable HTTP backend instead of spawning one",
     )
     parser.add_argument(
+        "--http-auth-token",
+        default=os.getenv("GDB_MCP_HTTP_AUTH_TOKEN"),
+        help="Bearer token for Streamable HTTP --backend-url; prefer GDB_MCP_HTTP_AUTH_TOKEN",
+    )
+    parser.add_argument(
         "--backend-command",
         default=os.getenv("GDB_MCP_BACKEND_COMMAND"),
         help=(
@@ -716,19 +744,29 @@ def main() -> None:
         command_args.extend(args.backend_arg)
 
     backend_env = _backend_subprocess_env() or {}
-    backend_env["GDB_MCP_TOOL_PROFILE"] = selection.profile.canonical_name
+    if selection.profile_explicit:
+        backend_env["GDB_MCP_TOOL_PROFILE"] = selection.profile.canonical_name
+    else:
+        backend_env.pop("GDB_MCP_TOOL_PROFILE", None)
     if selection.include_tools:
         backend_env["GDB_MCP_TOOLS"] = ",".join(selection.include_tools)
+    else:
+        backend_env.pop("GDB_MCP_TOOLS", None)
     if selection.exclude_tools:
         backend_env["GDB_MCP_EXCLUDE_TOOLS"] = ",".join(selection.exclude_tools)
+    else:
+        backend_env.pop("GDB_MCP_EXCLUDE_TOOLS", None)
     if enable_progress:
         backend_env["GDB_MCP_PROGRESS"] = "1"
+    if args.log_level is not None:
+        backend_env["GDB_MCP_LOG_LEVEL"] = parse_log_level(args.log_level)
     backend = LazyBackend(
         command=command,
         args=command_args,
         env=backend_env,
         cwd=args.backend_cwd,
         url=args.backend_url,
+        http_auth_token=args.http_auth_token,
         startup_timeout=startup_timeout,
         tool_profile=selection.profile.canonical_name,
         tool_profile_explicit=selection.profile_explicit,

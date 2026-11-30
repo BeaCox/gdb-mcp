@@ -19,7 +19,7 @@ from ..observability import redact_mapping
 from ..pagination import paginate_items
 from ..resources import command_reference_index, resource_index, tool_profile
 from ..responses import error_response
-from ..session import SessionManager
+from ..session import PolicyDeniedError, SessionManager
 
 ErrorHandler = Callable[[Exception], dict[str, Any]]
 ExecutableVersion = Callable[..., Awaitable[str | None]]
@@ -245,27 +245,35 @@ def _last_stop_summary(last_stop: object) -> dict[str, Any] | None:
 async def _breakpoint_summary(session: Any) -> dict[str, Any]:
     """Read a minimal active-breakpoint inventory without exposing locations."""
 
-    result = await session.execute("-break-list", timeout=2.0)
+    if not session.is_alive():
+        return {"available": False, "count": 0, "breakpoints": []}
+    try:
+        result = await session.execute("-break-list", timeout=2.0)
+    except Exception:
+        return {"available": False, "count": 0, "breakpoints": []}
     if result.error is not None or result.result_record is None:
         return {"available": False, "count": 0, "breakpoints": []}
 
-    table = result.result_record.results.get("BreakpointTable")
+    table = (result.result_record.results or {}).get("BreakpointTable")
     body = table.get("body") if isinstance(table, dict) else []
     if isinstance(body, dict):
         body = [body]
     if not isinstance(body, list):
         body = []
-    breakpoints = [
-        {
-            "number": item.get("number"),
-            "type": item.get("type"),
-            "enabled": item.get("enabled"),
-            "disposition": item.get("disp"),
-            "hit_count": item.get("times"),
-        }
-        for item in body
-        if isinstance(item, dict)
-    ]
+    breakpoints: list[dict[str, Any]] = []
+    for item in body:
+        if not isinstance(item, dict):
+            continue
+        bkpt = item.get("bkpt") if isinstance(item.get("bkpt"), dict) else item
+        breakpoints.append(
+            {
+                "number": bkpt.get("number"),
+                "type": bkpt.get("type"),
+                "enabled": bkpt.get("enabled"),
+                "disposition": bkpt.get("disp"),
+                "hit_count": bkpt.get("times"),
+            }
+        )
     return {
         "available": True,
         "count": len(breakpoints),
@@ -313,7 +321,7 @@ async def gdb_export_session_bundle(
         if not 1 <= event_limit <= 500:
             raise ValueError("event_limit must be between 1 and 500")
         if include_raw and not _require_config().allow_unsafe_execute:
-            raise PermissionError("include_raw requires --unsafe or GDB_MCP_ALLOW_UNSAFE=1")
+            raise PolicyDeniedError("include_raw requires --unsafe or GDB_MCP_ALLOW_UNSAFE=1")
 
         session = await _require_manager().get(session_id)
         commands = session.recent_commands(command_limit)
@@ -366,24 +374,12 @@ async def gdb_export_session_bundle(
 
 
 async def gdb_close_idle_sessions(max_idle_seconds: float = 3600.0) -> dict[str, Any]:
-    """Close live sessions idle for at least max_idle_seconds."""
+    """Close non-busy live sessions idle for at least max_idle_seconds."""
 
     try:
         if max_idle_seconds < 0:
             raise ValueError("max_idle_seconds must be non-negative")
-        now = time.time()
-        session_manager = _require_manager()
-        sessions = await session_manager.list()
-        closed: list[dict[str, Any]] = []
-        for session in sessions:
-            idle = now - float(session["last_activity_at"])
-            if idle < max_idle_seconds:
-                continue
-            try:
-                result = await session_manager.close(str(session["session_id"]))
-                closed.append({"session": session, "result": result, "idle_seconds": idle})
-            except Exception as exc:
-                closed.append({"session": session, "error": str(exc), "idle_seconds": idle})
+        closed = await _require_manager().prune_idle(max_idle_seconds=max_idle_seconds)
         return {"ok": True, "closed": closed, "closed_count": len(closed)}
     except Exception as exc:
         return _error(exc)

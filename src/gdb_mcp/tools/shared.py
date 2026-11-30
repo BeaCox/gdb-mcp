@@ -511,19 +511,156 @@ def _require_hex_bytes(name: str, value: str) -> str:
 
 
 _EXPRESSION_ASSIGNMENT_RE = re.compile(r"(?:<<|>>)=|(?<![<>=!])=(?!=)")
-_EXPRESSION_CALL_RE = re.compile(r"(?:[A-Za-z_$][\w$:]*|\]|\))\s*\(")
 _REGISTER_NAME_RE = re.compile(r"^\$?[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_PARENS_OPERATORS = frozenset(
+    {"sizeof", "alignof", "_Alignof", "typeof", "__typeof__", "__alignof__"}
+)
+_CAST_KEYWORDS = frozenset(
+    {
+        "void",
+        "char",
+        "short",
+        "int",
+        "long",
+        "float",
+        "double",
+        "signed",
+        "unsigned",
+        "bool",
+        "_Bool",
+        "const",
+        "volatile",
+        "restrict",
+        "struct",
+        "union",
+        "enum",
+        "class",
+        "typename",
+        "size_t",
+        "ssize_t",
+        "ptrdiff_t",
+        "intptr_t",
+        "uintptr_t",
+        "int8_t",
+        "uint8_t",
+        "int16_t",
+        "uint16_t",
+        "int32_t",
+        "uint32_t",
+        "int64_t",
+        "uint64_t",
+        "wchar_t",
+    }
+)
+_TYPE_TOKEN_RE = re.compile(r"^[A-Za-z_][\w:]*$")
+
+
+def _strip_quoted_literals(name: str, expression: str) -> str:
+    """Replace single/double-quoted literals with empty quotes while checking balance."""
+
+    out: list[str] = []
+    idx = 0
+    length = len(expression)
+    while idx < length:
+        char = expression[idx]
+        if char not in {'"', "'"}:
+            out.append(char)
+            idx += 1
+            continue
+        quote = char
+        idx += 1
+        closed = False
+        while idx < length:
+            cur = expression[idx]
+            idx += 1
+            if cur == "\\":
+                if idx >= length:
+                    raise ValueError(f"{name} contains an unterminated escape sequence")
+                idx += 1
+                continue
+            if cur == quote:
+                closed = True
+                break
+        if not closed:
+            raise ValueError(f"{name} contains an unterminated quote")
+        out.append('""')
+    return "".join(out)
+
+
+def _is_type_cast_inner(inner: str) -> bool:
+    """Return True if ``inner`` inside ``(...)`` looks like a C/C++ type cast, not a call."""
+
+    text = inner.strip()
+    if not text or text.startswith("*") or "(" in text or ")" in text:
+        return False
+    pointer_or_ref = False
+    while text.endswith(("*", "&", " ", "\t")):
+        if text[-1] in {"*", "&"}:
+            pointer_or_ref = True
+        text = text[:-1]
+    tokens = text.split()
+    if not tokens:
+        return False
+    if pointer_or_ref:
+        return all(_TYPE_TOKEN_RE.fullmatch(token) is not None for token in tokens)
+    if all(token in _CAST_KEYWORDS for token in tokens):
+        return True
+    return (
+        len(tokens) == 2
+        and tokens[0] in {"struct", "union", "enum"}
+        and _TYPE_TOKEN_RE.fullmatch(tokens[1]) is not None
+    )
+
+
+def _contains_unsafe_call(stripped: str) -> bool:
+    """Return True if ``stripped`` contains a function or function-pointer call."""
+
+    for idx, char in enumerate(stripped):
+        if char != "(":
+            continue
+        prev = idx - 1
+        while prev >= 0 and stripped[prev].isspace():
+            prev -= 1
+        if prev < 0:
+            continue
+        ch = stripped[prev]
+        if ch == "]":
+            return True
+        if ch == ")":
+            depth = 1
+            pos = prev - 1
+            while pos >= 0 and depth > 0:
+                if stripped[pos] == ")":
+                    depth += 1
+                elif stripped[pos] == "(":
+                    depth -= 1
+                pos -= 1
+            if depth != 0:
+                return True
+            open_idx = pos + 1
+            if not _is_type_cast_inner(stripped[open_idx + 1 : prev]):
+                return True
+            continue
+        if ch.isalnum() or ch in "_$:":
+            start = prev
+            while start >= 0 and (stripped[start].isalnum() or stripped[start] in "_$:"):
+                start -= 1
+            ident = stripped[start + 1 : prev + 1]
+            if re.fullmatch(r"[A-Za-z_$][\w$:]*", ident) and ident not in _SAFE_PARENS_OPERATORS:
+                return True
+    return False
 
 
 def _require_read_expression(name: str, expression: str) -> None:
     _require_single_line(name, expression)
     if not expression.strip():
         raise ValueError(f"{name} must not be empty")
-    if any(char in expression for char in ";{}"):
+    stripped = _strip_quoted_literals(name, expression)
+    if any(char in stripped for char in ";{}"):
         raise ValueError(f"{name} contains unsupported control characters")
-    if "++" in expression or "--" in expression or _EXPRESSION_ASSIGNMENT_RE.search(expression):
+    if "++" in stripped or "--" in stripped or _EXPRESSION_ASSIGNMENT_RE.search(stripped):
         raise ValueError(f"{name} must not modify the inferior")
-    if _EXPRESSION_CALL_RE.search(expression):
+    if _contains_unsafe_call(stripped):
         raise ValueError(f"{name} must not call functions in safe mode")
 
 

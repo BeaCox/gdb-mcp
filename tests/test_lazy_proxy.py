@@ -1,9 +1,12 @@
 import asyncio
+import io
 import json
 import os
 import sys
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -12,6 +15,7 @@ from gdb_mcp.lazy import (
     LazyBackend,
     _backend_subprocess_env,
     _dispatch_jsonrpc,
+    _run_raw_stdio_proxy,
     list_proxy_resources,
     list_proxy_tools,
     read_proxy_resource,
@@ -511,6 +515,110 @@ class LazyProxyTests(unittest.TestCase):
                         "gdb_close_session",
                         {"session_id": session_id},
                     )
+
+    def test_lazy_backend_http_client_sends_bearer_token_and_extended_timeout(self) -> None:
+        asyncio.run(self._test_lazy_backend_http_client())
+
+    async def _test_lazy_backend_http_client(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeAsyncClient:
+            def __init__(self, *, headers=None, timeout=None):
+                captured["headers"] = headers
+                captured["timeout"] = timeout
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        @asynccontextmanager
+        async def fake_streamable_http_client(url, *, http_client=None):
+            captured["url"] = url
+            yield object(), object()
+
+        class FakeClientSession:
+            def __init__(self, read, write):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def initialize(self):
+                return None
+
+            async def call_tool(self, name, arguments, progress_callback=None):
+                return _FakeToolResult({"ok": True})
+
+        backend = LazyBackend(
+            url="https://debug.example/mcp",
+            http_auth_token="my-secret",
+            startup_timeout=7.5,
+        )
+        with (
+            patch("httpx2.AsyncClient", FakeAsyncClient),
+            patch("gdb_mcp.lazy.streamable_http_client", fake_streamable_http_client),
+            patch("gdb_mcp.lazy.ClientSession", FakeClientSession),
+        ):
+            result = await backend.call_tool("gdb_server_health", {})
+            await backend.close()
+
+        self.assertEqual(result.payload, {"ok": True})
+        self.assertEqual(captured["url"], "https://debug.example/mcp")
+        self.assertEqual(captured["headers"], {"Authorization": "Bearer my-secret"})
+        self.assertEqual(captured["timeout"].connect, 7.5)
+        self.assertGreaterEqual(captured["timeout"].read, 300.0)
+
+    def test_raw_stdio_proxy_handles_request_larger_than_64kib(self) -> None:
+        asyncio.run(self._test_raw_stdio_proxy_large_request())
+
+    async def _test_raw_stdio_proxy_large_request(self) -> None:
+        r_fd, w_fd = os.pipe()
+        large_payload = {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "gdb_server_health",
+                "arguments": {"blob": "A" * 70_000},
+            },
+        }
+        raw_line = (json.dumps(large_payload) + "\n").encode("utf-8")
+        out_buf = io.BytesIO()
+
+        class FakeStdStream:
+            def __init__(self, buf):
+                self.buffer = buf
+
+        def _feed_pipe() -> None:
+            try:
+                view = memoryview(raw_line)
+                written = 0
+                while written < len(view):
+                    written += os.write(w_fd, view[written:])
+            finally:
+                os.close(w_fd)
+
+        with os.fdopen(r_fd, "rb", buffering=0) as r_stream:
+            writer_task = asyncio.create_task(asyncio.to_thread(_feed_pipe))
+            backend = _FakeBackend({"content": [], "structuredContent": {"ok": True}})
+            with (
+                patch.object(sys, "stdin", FakeStdStream(r_stream)),
+                patch.object(sys, "stdout", FakeStdStream(out_buf)),
+            ):
+                await _run_raw_stdio_proxy(backend)
+            await writer_task
+
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(backend.calls[0][0], "gdb_server_health")
+        self.assertEqual(len(backend.calls[0][1]["blob"]), 70_000)
+        response = json.loads(out_buf.getvalue().decode("utf-8").strip())
+        self.assertEqual(response["id"], 99)
+        self.assertEqual(response["result"]["structuredContent"], {"ok": True})
 
 
 if __name__ == "__main__":

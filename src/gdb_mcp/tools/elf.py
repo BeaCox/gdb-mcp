@@ -8,7 +8,10 @@ import asyncio
 import shutil
 from typing import Any
 
+from anyio import CancelScope
+
 from ..pagination import paginate_text_lines
+from ..process import subprocess_group_kwargs, terminate_process_group
 from ..session import GdbSession, _truncate_text
 from .shared import (
     _require_cli_target,
@@ -82,24 +85,21 @@ def _profile_large_payload(
 
 
 async def _terminate_readelf(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
-        return
-    process.kill()
-    await process.wait()
+    await terminate_process_group(process, process.pid, timeout=2.0)
 
 
-async def _run_readelf(
+async def _run_readelf_with_full_stdout(
     file_path: str,
     args: list[str],
     timeout: float,
     output: str = "raw",
     cursor: str | None = None,
     page_size: int | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     _require_output_profile(output)
     readelf = shutil.which("readelf")
     if readelf is None:
-        return {"ok": False, "error": "readelf is not available on PATH"}
+        return {"ok": False, "error": "readelf is not available on PATH"}, ""
     process = await asyncio.create_subprocess_exec(
         readelf,
         "-W",
@@ -108,17 +108,20 @@ async def _run_readelf(
         file_path,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **subprocess_group_kwargs(),
     )
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except asyncio.CancelledError:
-        await _terminate_readelf(process)
+        with CancelScope(shield=True):
+            await _terminate_readelf(process)
         raise
     except asyncio.TimeoutError:
         await _terminate_readelf(process)
-        return {"ok": False, "error": f"readelf timed out after {timeout} seconds"}
+        return {"ok": False, "error": f"readelf timed out after {timeout} seconds"}, ""
 
-    stdout_text = stdout.decode(errors="replace")
+    full_stdout = stdout.decode(errors="replace")
+    stdout_text = full_stdout
     stdout_lines, stdout_pagination = paginate_text_lines(
         stdout_text,
         cursor=cursor,
@@ -149,16 +152,38 @@ async def _run_readelf(
         "output_limit_chars": output_limit,
         "stdout_pagination": stdout_pagination,
     }
-    return _profile_large_payload(
-        payload,
-        output,
-        summary_fields={
-            "command": payload["command"],
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
-            "stdout_pagination": stdout_pagination,
-        },
+    return (
+        _profile_large_payload(
+            payload,
+            output,
+            summary_fields={
+                "command": payload["command"],
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+                "stdout_pagination": stdout_pagination,
+            },
+        ),
+        full_stdout,
     )
+
+
+async def _run_readelf(
+    file_path: str,
+    args: list[str],
+    timeout: float,
+    output: str = "raw",
+    cursor: str | None = None,
+    page_size: int | None = None,
+) -> dict[str, Any]:
+    payload, _ = await _run_readelf_with_full_stdout(
+        file_path,
+        args,
+        timeout,
+        output=output,
+        cursor=cursor,
+        page_size=page_size,
+    )
+    return payload
 
 
 async def _resolve_elf_file(
@@ -177,29 +202,27 @@ async def _resolve_elf_file(
     return session.program, session
 
 
+async def collect_elf_bundle_with_stdout(
+    file_path: str,
+    timeout: float,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Run all standard readelf metadata queries once in parallel and keep full stdout."""
+
+    keys = ("header", "sections", "program_headers", "dynamic", "symbols", "notes")
+    flags = (["-h"], ["-S"], ["-l"], ["-d"], ["-s"], ["-n"])
+    results = await asyncio.gather(
+        *(_run_readelf_with_full_stdout(file_path, flag, timeout) for flag in flags)
+    )
+    bundle: dict[str, dict[str, Any]] = {}
+    full_stdout: dict[str, str] = {}
+    for key, (payload, raw_stdout) in zip(keys, results, strict=True):
+        bundle[key] = payload
+        full_stdout[key] = raw_stdout
+    return bundle, full_stdout
+
+
 async def collect_elf_bundle(file_path: str, timeout: float) -> dict[str, dict[str, Any]]:
     """Run all standard readelf metadata queries once in parallel."""
 
-    (
-        header,
-        sections,
-        program_headers,
-        dynamic,
-        symbols,
-        notes,
-    ) = await asyncio.gather(
-        _run_readelf(file_path, ["-h"], timeout),
-        _run_readelf(file_path, ["-S"], timeout),
-        _run_readelf(file_path, ["-l"], timeout),
-        _run_readelf(file_path, ["-d"], timeout),
-        _run_readelf(file_path, ["-s"], timeout),
-        _run_readelf(file_path, ["-n"], timeout),
-    )
-    return {
-        "header": header,
-        "sections": sections,
-        "program_headers": program_headers,
-        "dynamic": dynamic,
-        "symbols": symbols,
-        "notes": notes,
-    }
+    bundle, _ = await collect_elf_bundle_with_stdout(file_path, timeout)
+    return bundle

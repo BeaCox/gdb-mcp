@@ -90,7 +90,7 @@ to defaults.
 | `--startup-timeout` | `GDB_MCP_BACKEND_STARTUP_TIMEOUT` | `30` | Finite number `> 0` seconds |
 | `--allow-remote` | `GDB_MCP_ALLOW_REMOTE` | `false` | Acknowledge non-loopback HTTP listener |
 | `--allow-unsafe-over-http` | `GDB_MCP_ALLOW_UNSAFE_OVER_HTTP` | `false` | Allow unsafe tools over remote HTTP |
-| `--http-auth-token` | `GDB_MCP_HTTP_AUTH_TOKEN` | unset | Bearer token for HTTP clients |
+| `--http-auth-token` | `GDB_MCP_HTTP_AUTH_TOKEN` | unset | Bearer token for HTTP server and `--backend-url` proxy |
 | `--http-auth-issuer-url` | `GDB_MCP_HTTP_AUTH_ISSUER_URL` | unset | OAuth issuer URL |
 | `--http-auth-resource-url` | `GDB_MCP_HTTP_AUTH_RESOURCE_URL` | unset | Public MCP resource URL |
 | — | `GDB_MCP_MAX_RECENT_RECORDS` | `500` | Integer `10..5000` |

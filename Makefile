@@ -38,6 +38,7 @@ build:
 check: lint tools-doc-check validate-manifests
 	uv run python scripts/sync_release_version.py --check
 	uv run python scripts/validate_registry_metadata.py
+	uv run python scripts/check_mcp_contract.py --check
 	uv run python scripts/check_lazy_startup.py --budget 5 --initialize-budget 3
 	uv run python scripts/check_response_budgets.py
 	uv run python scripts/run_eval_harness.py

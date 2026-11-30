@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
+from ..mi import c_escape
 from .shared import (
     _error,
     _require_breakpoint_number,
@@ -49,6 +51,13 @@ async def gdb_set_breakpoint(
 
     try:
         _require_cli_target("location", location)
+        if any(char in location for char in ";{}"):
+            raise ValueError("location contains unsupported control characters")
+        if re.search(r"(?:^|\s)if(?:\s|\(|$)", location):
+            raise ValueError("Pass breakpoint conditions via the condition parameter")
+        stripped_location = location.lstrip()
+        if stripped_location.startswith("*"):
+            _require_read_expression("location", stripped_location[1:])
         if condition is not None:
             _require_read_expression("condition", condition)
         if hardware and temporary:
@@ -134,8 +143,11 @@ async def gdb_breakpoint_commands(
             if not command.strip():
                 raise ValueError("commands must not contain empty commands")
         session = await manager.get(session_id)
-        script = "\n".join(["commands " + number, *commands, "end"])
-        return _result(session, await session.execute(script, timeout=10.0))
+        encoded = " ".join(c_escape(command) for command in commands)
+        return _result(
+            session,
+            await session.execute(f"-break-commands {number} {encoded}", timeout=10.0),
+        )
     except Exception as exc:
         return _error(exc)
 

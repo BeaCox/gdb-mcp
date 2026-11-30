@@ -51,6 +51,7 @@ def format_paged_console_payload(
     default_page_size: int,
     max_page_size: int,
     cursor_scope: str,
+    snapshot: str | None = None,
 ) -> dict[str, Any]:
     """Paginate console lines and apply the requested output profile."""
 
@@ -61,6 +62,7 @@ def format_paged_console_payload(
         default_page_size=default_page_size,
         max_page_size=max_page_size,
         cursor_scope=cursor_scope,
+        snapshot=snapshot,
     )
     paged = {
         **payload,

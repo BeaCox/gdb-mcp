@@ -9,12 +9,14 @@ from gdb_mcp.server import (
     gdb_address_info,
     gdb_attach,
     gdb_backtrace,
+    gdb_breakpoint_commands,
     gdb_checksec,
     gdb_close_session,
     gdb_continue,
     gdb_continue_and_context,
     gdb_create_session,
     gdb_current_location,
+    gdb_delete_breakpoint,
     gdb_detach,
     gdb_disassemble,
     gdb_elf_info,
@@ -22,14 +24,17 @@ from gdb_mcp.server import (
     gdb_frame_variables,
     gdb_info_files,
     gdb_launch_gdbserver,
+    gdb_list_breakpoints,
     gdb_load_core,
     gdb_memory_mappings,
     gdb_nearpc,
     gdb_print,
     gdb_pwn_context,
+    gdb_read_memory,
     gdb_rr_record,
     gdb_run,
     gdb_run_and_context,
+    gdb_select_frame,
     gdb_set_breakpoint,
     gdb_set_remote_paths,
     gdb_set_watchpoint,
@@ -41,6 +46,7 @@ from gdb_mcp.server import (
     gdb_thread_apply_all_backtrace,
     gdb_threads,
     gdb_vmmap_structured,
+    runtime_config,
 )
 from gdb_mcp.session import SessionManager
 
@@ -558,6 +564,103 @@ class GdbSessionSmokeTests(unittest.TestCase):
                 self.assertEqual(evaluated["results"]["value"], "1234")
             finally:
                 await gdb_close_session(session_id)
+
+    def test_regression_fixes_live_gdb_smoke(self) -> None:
+        if shutil.which("cc") is None:
+            self.skipTest("cc is not available")
+        if shutil.which("gdb") is None:
+            self.skipTest("gdb is not available")
+
+        asyncio.run(self._run_regression_fixes_live_gdb_smoke())
+
+    async def _run_regression_fixes_live_gdb_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "sample"
+            await compile_fixture(self, SAMPLE, binary)
+            created = await gdb_create_session(program=str(binary), startup_timeout=10)
+            self.assertTrue(created["ok"], created)
+            session_id = created["session"]["session_id"]
+            previous_unsafe = runtime_config.allow_unsafe_execute
+            try:
+                bp = await gdb_set_breakpoint(session_id, "add")
+                self.assertTrue(bp["ok"], bp)
+
+                runtime_config.allow_unsafe_execute = True
+                bp_cmds = await gdb_breakpoint_commands(
+                    session_id,
+                    "1",
+                    ["silent", "continue"],
+                )
+                self.assertTrue(bp_cmds["ok"], bp_cmds)
+                bp_list = await gdb_list_breakpoints(session_id)
+                self.assertTrue(bp_list["ok"], bp_list)
+
+                deleted = await gdb_delete_breakpoint(session_id, "1")
+                self.assertTrue(deleted["ok"], deleted)
+                bp_none = await gdb_set_breakpoint(session_id, "add")
+                self.assertTrue(bp_none["ok"], bp_none)
+
+                run_ctx = await gdb_run_and_context(session_id, timeout=10.0)
+                self.assertTrue(run_ctx["ok"], run_ctx)
+                self.assertEqual(run_ctx["location"]["func"], "add")
+
+                args_f0 = await gdb_frame_variables(session_id, mode="args", output="summary")
+                self.assertTrue(args_f0["ok"], args_f0)
+                self.assertEqual(args_f0["variable_count"], 2)
+
+                locs_f0 = await gdb_frame_variables(session_id, mode="locals", output="summary")
+                self.assertTrue(locs_f0["ok"], locs_f0)
+                self.assertEqual(locs_f0["variable_count"], 1)
+
+                all_f0 = await gdb_frame_variables(session_id, mode="all", output="summary")
+                self.assertTrue(all_f0["ok"], all_f0)
+                self.assertEqual(all_f0["variable_count"], 3)
+
+                sel = await gdb_select_frame(session_id, 1)
+                self.assertTrue(sel["ok"], sel)
+                args_f1 = await gdb_frame_variables(session_id, mode="args", output="summary")
+                self.assertTrue(args_f1["ok"], args_f1)
+                self.assertEqual(args_f1["variable_count"], 0)
+
+                await gdb_select_frame(session_id, 0)
+                full_mem = await gdb_read_memory(session_id, "(int *)&a", 8)
+                self.assertTrue(full_mem["ok"], full_mem)
+                page1 = await gdb_read_memory(session_id, "(int *)&a", 8, page_size=4)
+                self.assertTrue(page1["ok"], page1)
+                page2 = await gdb_read_memory(
+                    session_id,
+                    "(int *)&a",
+                    8,
+                    cursor=page1["pagination"]["next_cursor"],
+                    page_size=4,
+                )
+                self.assertTrue(page2["ok"], page2)
+                self.assertEqual(page2["read_address"], "((char *)((int *)&a))+4")
+                full_hex = full_mem["results"]["memory"][0]["contents"]
+                p1_hex = page1["results"]["memory"][0]["contents"]
+                p2_hex = page2["results"]["memory"][0]["contents"]
+                self.assertEqual(p1_hex + p2_hex, full_hex)
+            finally:
+                runtime_config.allow_unsafe_execute = previous_unsafe
+                await gdb_close_session(session_id)
+
+        if shutil.which("readelf") is not None and await asyncio.to_thread(
+            Path("/usr/bin/ls").exists
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                "readelf",
+                "-W",
+                "-s",
+                "--",
+                "/usr/bin/ls",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+            if "__stack_chk_fail" in stdout.decode(errors="replace"):
+                checksec = await gdb_checksec(file_path="/usr/bin/ls")
+                self.assertTrue(checksec["ok"], checksec)
+                self.assertTrue(checksec["security"]["canary"])
 
 
 if __name__ == "__main__":

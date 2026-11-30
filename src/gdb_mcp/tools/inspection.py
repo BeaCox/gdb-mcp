@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
 from ..analysis import source_context as _source_context
-from ..pagination import paginate_range
+from ..pagination import paginate_range, snapshot_fingerprint
 from .execution import (
     gdb_continue,
     gdb_next,
@@ -332,13 +332,24 @@ async def gdb_disassemble(
         if location and (start_address or end_address):
             raise ValueError("Use either location or start_address/end_address, not both")
         if location:
-            _require_cli_target("location", location)
+            stripped = location.strip()
+            if (
+                stripped.startswith("'")
+                and stripped.endswith("'")
+                and len(stripped) >= 2
+                and "'" not in stripped[1:-1]
+            ):
+                _require_cli_target("location", location)
+                if any(char in location for char in ";{}"):
+                    raise ValueError("location contains unsupported control characters")
+            else:
+                _require_read_expression("location", location)
             target = location
         else:
             if not start_address or not end_address:
                 raise ValueError("Provide location or both start_address and end_address")
-            _require_cli_target("start_address", start_address)
-            _require_cli_target("end_address", end_address)
+            _require_read_expression("start_address", start_address)
+            _require_read_expression("end_address", end_address)
             target = f"{start_address},{end_address}"
 
         options = disassembly_options(mixed, raw_bytes)
@@ -401,6 +412,7 @@ async def gdb_run_and_context(
     max_frames: int = 10,
     include_raw: bool = False,
     output: str = "structured",
+    context: Context | None = None,
 ) -> dict[str, Any]:
     """Run or restart the inferior, then return a compact stop context."""
 
@@ -411,6 +423,7 @@ async def gdb_run_and_context(
             args=args,
             timeout=timeout,
             auto_interrupt=auto_interrupt,
+            context=context,
         )
         return await _collect_context(
             session_id,
@@ -431,6 +444,7 @@ async def gdb_continue_and_context(
     max_frames: int = 10,
     include_raw: bool = False,
     output: str = "structured",
+    context: Context | None = None,
 ) -> dict[str, Any]:
     """Continue execution, then return a compact stop or exit summary."""
 
@@ -440,6 +454,7 @@ async def gdb_continue_and_context(
             session_id,
             timeout=timeout,
             auto_interrupt=auto_interrupt,
+            context=context,
         )
         return await _collect_context(
             session_id,
@@ -694,6 +709,12 @@ async def gdb_source(
             command = "list"
         else:
             _require_cli_target("location", location)
+            if any(char in location for char in ";{}"):
+                raise ValueError("location contains unsupported control characters")
+            for part in location.split(","):
+                stripped_part = part.lstrip()
+                if stripped_part.startswith("*"):
+                    _require_read_expression("location", stripped_part[1:])
             command = f"list {location}"
         session = await manager.get(session_id)
         payload = _result(session, await session.execute(command, timeout=10.0))
@@ -736,6 +757,7 @@ async def gdb_thread_apply_all_backtrace(
                 timeout=15.0,
             ),
         )
+        console_lines = str(payload.get("console") or "").splitlines()
         return format_paged_console_payload(
             payload,
             output=output,
@@ -744,6 +766,7 @@ async def gdb_thread_apply_all_backtrace(
             default_page_size=200,
             max_page_size=2_000,
             cursor_scope=f"session:{session_id}:thread-all-backtrace:{max_frames}",
+            snapshot=f"{session.pagination_version}:{snapshot_fingerprint(console_lines)}",
         )
     except Exception as exc:
         return _error(exc)
@@ -774,6 +797,31 @@ async def gdb_stack_arguments(
         return _error(exc)
 
 
+def _extract_frame_variables(payload: dict[str, Any], mode: str) -> list[dict[str, Any]]:
+    results = payload.get("results")
+    if not isinstance(results, dict):
+        return []
+    if mode == "all":
+        return _variables_from_locals(payload)
+    if mode == "locals":
+        items = results.get("locals")
+        if not isinstance(items, list):
+            items = results.get("variables")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    stack_args = results.get("stack-args")
+    if not isinstance(stack_args, list):
+        return []
+    extracted: list[dict[str, Any]] = []
+    for frame_entry in stack_args:
+        if not isinstance(frame_entry, dict):
+            continue
+        frame = frame_entry.get("frame")
+        args = frame.get("args") if isinstance(frame, dict) else frame_entry.get("args")
+        if isinstance(args, list):
+            extracted.extend(item for item in args if isinstance(item, dict))
+    return extracted
+
+
 async def gdb_frame_variables(
     session_id: str,
     mode: str = "locals",
@@ -792,8 +840,23 @@ async def gdb_frame_variables(
         if command is None:
             raise ValueError("mode must be one of: locals, args, all")
         session = await manager.get(session_id)
+        if mode == "args":
+            level = 0
+            frame_res = await session.execute("-stack-info-frame", timeout=5.0)
+            if (
+                frame_res.result_record is not None
+                and isinstance(frame_res.result_record.results, dict)
+            ):
+                frame_info = frame_res.result_record.results.get("frame")
+                if isinstance(frame_info, dict):
+                    raw_level = frame_info.get("level")
+                    if isinstance(raw_level, str) and raw_level.isdigit():
+                        level = int(raw_level)
+                    elif isinstance(raw_level, int) and raw_level >= 0:
+                        level = raw_level
+            command = f"-stack-list-arguments --simple-values {level} {level}"
         payload = _result(session, await session.execute(command, timeout=10.0))
-        variables = _variables_from_locals(payload)
+        variables = _extract_frame_variables(payload, mode)
         return _profile_command_payload(
             payload,
             output,
@@ -897,7 +960,7 @@ async def gdb_read_memory(
             snapshot=str(session.pagination_version),
         )
         read_count = max(0, page_end - page_start)
-        read_address = f"({address})+{page_start}" if page_start else address
+        read_address = f"((char *)({address}))+{page_start}" if page_start else address
         if read_count:
             payload = _result(
                 session,
@@ -1052,6 +1115,7 @@ async def gdb_memory_mappings(
         _require_output_profile(output)
         session = await manager.get(session_id)
         payload = _result(session, await session.execute("info proc mappings", timeout=10.0))
+        console_lines = str(payload.get("console") or "").splitlines()
         return format_paged_console_payload(
             payload,
             output=output,
@@ -1060,6 +1124,7 @@ async def gdb_memory_mappings(
             default_page_size=200,
             max_page_size=2_000,
             cursor_scope=f"session:{session_id}:memory-mappings",
+            snapshot=f"{session.pagination_version}:{snapshot_fingerprint(console_lines)}",
         )
     except Exception as exc:
         return _error(exc)

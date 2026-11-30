@@ -1,5 +1,8 @@
 """Execution and target-control MCP tools."""
 
+# Public debugger APIs intentionally expose numeric timeouts.
+# ruff: noqa: ASYNC109
+
 from __future__ import annotations
 
 import asyncio
@@ -10,10 +13,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
 from ..mi import c_escape
+from ..process import subprocess_group_kwargs, terminate_process_group
 from ..session import GdbMcpError, GdbSession, PolicyDeniedError, _truncate_text
 from .progress import report_progress
 from .shared import (
@@ -155,7 +160,8 @@ async def gdb_attach(
             }
         return {"ok": payload["ok"], "session": session.describe(), "command": payload}
     except asyncio.CancelledError:
-        await close_created_session()
+        with CancelScope(shield=True):
+            await close_created_session()
         raise
     except Exception as exc:
         await close_created_session()
@@ -197,7 +203,7 @@ async def gdb_load_core(
             )
             created_session = True
         result = await session.execute(
-            f"target core {core_path}",
+            f"target core {c_escape(core_path)}",
             timeout=timeout,
         )
         payload = _result(session, result)
@@ -212,7 +218,8 @@ async def gdb_load_core(
             session.state = "stopped"
         return {"ok": payload["ok"], "session": session.describe(), "command": payload}
     except asyncio.CancelledError:
-        await close_created_session()
+        with CancelScope(shield=True):
+            await close_created_session()
         raise
     except Exception as exc:
         await close_created_session()
@@ -260,14 +267,14 @@ async def gdb_run(
     try:
         await report_progress(context, 0, "Preparing inferior run")
         session = await manager.get(session_id)
-        if args:
+        if args is not None:
             encoded_args = " ".join(c_escape(arg) for arg in args)
-            args_result = await session.execute(
-                f"-exec-arguments {encoded_args}",
-                timeout=3.0,
-            )
-            if not _result(session, args_result)["ok"]:
-                return _result(session, args_result)
+            args_cmd = f"-exec-arguments {encoded_args}" if encoded_args else "-exec-arguments"
+            args_result = await session.execute(args_cmd, timeout=3.0)
+            args_payload = _result(session, args_result)
+            if not args_payload["ok"]:
+                return args_payload
+            session.args = list(args)
         await report_progress(context, 50, "Run command dispatched")
         result = await session.execute(
             "-exec-run",
@@ -429,14 +436,7 @@ def _default_rr_trace_dir(program: str) -> str:
 
 
 async def _terminate_process(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
-        return
-    process.terminate()
-    try:
-        await asyncio.wait_for(process.wait(), timeout=2.0)
-    except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
+    await terminate_process_group(process, process.pid, timeout=2.0)
 
 
 async def gdb_rr_record(
@@ -482,14 +482,16 @@ async def gdb_rr_record(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=cwd,
+            **subprocess_group_kwargs(),
         )
         await report_progress(context, 50, "rr recording started")
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
         except asyncio.CancelledError:
-            await _terminate_process(process)
-            if auto_parent is not None:
-                await asyncio.to_thread(shutil.rmtree, auto_parent, True)
+            with CancelScope(shield=True):
+                await _terminate_process(process)
+                if auto_parent is not None:
+                    await asyncio.to_thread(shutil.rmtree, auto_parent, True)
             raise
         except asyncio.TimeoutError:
             await _terminate_process(process)

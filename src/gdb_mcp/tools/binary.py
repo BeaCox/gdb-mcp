@@ -55,15 +55,16 @@ from ..analysis import (
 from ..analysis import (
     register_rows as _register_rows,
 )
-from ..pagination import paginate_items
+from ..pagination import paginate_items, snapshot_fingerprint
 from ..session import GdbSession
 from .breakpoints import gdb_set_breakpoint
 from .elf import (
     _command_status,
     _profile_large_payload,
     _resolve_elf_file,
-    _run_readelf,
-    collect_elf_bundle,
+    _run_readelf,  # noqa: F401 - kept for compatibility with gdb_mcp.server
+    _run_readelf_with_full_stdout,
+    collect_elf_bundle_with_stdout,
 )
 from .inspection import (
     gdb_backtrace,
@@ -167,6 +168,7 @@ def _build_vmmap_payload(
     page_size: int | None = None,
     address_payload: dict[str, Any] | None = None,
     address_value: int | None = None,
+    pagination_version: int = 0,
 ) -> dict[str, Any]:
     filtered = mappings
     if address_value is not None:
@@ -194,6 +196,7 @@ def _build_vmmap_payload(
         cursor_scope=(
             f"session:{session_id}:vmmap:{address}:{module}:{executable}:{writable}"
         ),
+        snapshot=f"{pagination_version}:{snapshot_fingerprint(filtered)}",
     )
 
     gaps: list[dict[str, str]] = []
@@ -283,6 +286,7 @@ async def gdb_vmmap_structured(
             page_size=page_size,
             address_payload=address_payload,
             address_value=address_value,
+            pagination_version=session.pagination_version,
         )
     except Exception as exc:
         return _error(exc)
@@ -687,7 +691,12 @@ async def gdb_pwn_context(
             gdb_read_register(session_id, "sp"),
             _structured_mappings(session),
         )
-        vmmap = _build_vmmap_payload(session_id, vmmap_raw, mappings)
+        vmmap = _build_vmmap_payload(
+            session_id,
+            vmmap_raw,
+            mappings,
+            pagination_version=session.pagination_version,
+        )
         nearpc = await _nearpc_with_mappings(
             session,
             "$pc",
@@ -768,15 +777,24 @@ def _checksec_from_parts(
     symbols: dict[str, Any],
     notes: dict[str, Any],
     output: str,
+    full_stdout: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    raw_stdout = full_stdout or {}
+    header_stdout = raw_stdout.get("header") or str(header.get("stdout") or "")
+    program_headers_stdout = (
+        raw_stdout.get("program_headers") or str(program_headers.get("stdout") or "")
+    )
+    dynamic_stdout = raw_stdout.get("dynamic") or str(dynamic.get("stdout") or "")
+    symbols_stdout = raw_stdout.get("symbols") or str(symbols.get("stdout") or "")
+    notes_stdout = raw_stdout.get("notes") or str(notes.get("stdout") or "")
+
     ok = bool(header.get("ok") and program_headers.get("ok"))
     security = _parse_checksec(
-        str(header.get("stdout") or ""),
-        str(program_headers.get("stdout") or ""),
-        str(dynamic.get("stdout") or ""),
-        str(symbols.get("stdout") or ""),
+        header_stdout,
+        program_headers_stdout,
+        dynamic_stdout,
+        symbols_stdout,
     )
-    notes_stdout = str(notes.get("stdout") or "")
     build_id_match = _BUILD_ID_RE.search(notes_stdout)
     security["build_id"] = build_id_match.group("build_id") if build_id_match else ""
     security["ibt"] = "IBT" in notes_stdout
@@ -809,18 +827,33 @@ def _elf_info_from_bundle(
     file_path: str,
     bundle: dict[str, dict[str, Any]],
     profile: str,
+    full_stdout: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    raw_stdout = full_stdout or {}
     header = bundle["header"]
     sections = bundle["sections"]
     program_headers = bundle["program_headers"]
     dynamic = bundle["dynamic"]
     notes = bundle["notes"]
     symbols = bundle["symbols"]
-    header_stdout = str(header.get("stdout") or "")
-    sections_stdout = str(sections.get("stdout") or "")
-    notes_stdout = str(notes.get("stdout") or "")
+    header_stdout = raw_stdout.get("header") or str(header.get("stdout") or "")
+    sections_stdout = raw_stdout.get("sections") or str(sections.get("stdout") or "")
+    program_headers_stdout = (
+        raw_stdout.get("program_headers") or str(program_headers.get("stdout") or "")
+    )
+    dynamic_stdout = raw_stdout.get("dynamic") or str(dynamic.get("stdout") or "")
+    symbols_stdout = raw_stdout.get("symbols") or str(symbols.get("stdout") or "")
+    notes_stdout = raw_stdout.get("notes") or str(notes.get("stdout") or "")
     build_id_match = _BUILD_ID_RE.search(notes_stdout)
     parsed_sections = _parse_sections(sections_stdout)
+    security = _parse_checksec(
+        header_stdout,
+        program_headers_stdout,
+        dynamic_stdout,
+        symbols_stdout,
+    )
+    security["ibt"] = "IBT" in notes_stdout
+    security["shstk"] = "SHSTK" in notes_stdout
     payload: dict[str, Any] = {
         "ok": bool(header.get("ok")),
         "session_id": session_id,
@@ -828,12 +861,7 @@ def _elf_info_from_bundle(
         "header": _parse_elf_header(header_stdout),
         "sections": parsed_sections,
         "section_count": len(parsed_sections),
-        "security": _parse_checksec(
-            header_stdout,
-            str(program_headers.get("stdout") or ""),
-            str(dynamic.get("stdout") or ""),
-            str(symbols.get("stdout") or ""),
-        ),
+        "security": security,
         "build_id": build_id_match.group("build_id") if build_id_match else "",
     }
     if profile == "raw":
@@ -868,12 +896,18 @@ async def gdb_checksec(
     try:
         _require_output_profile(output)
         path, session = await _resolve_elf_file(session_id=session_id, file_path=file_path)
-        header, program_headers, dynamic, symbols, notes = await asyncio.gather(
-            _run_readelf(path, ["-h"], timeout),
-            _run_readelf(path, ["-l"], timeout),
-            _run_readelf(path, ["-d"], timeout),
-            _run_readelf(path, ["-s"], timeout),
-            _run_readelf(path, ["-n"], timeout),
+        (
+            (header, header_stdout),
+            (program_headers, program_headers_stdout),
+            (dynamic, dynamic_stdout),
+            (symbols, symbols_stdout),
+            (notes, notes_stdout),
+        ) = await asyncio.gather(
+            _run_readelf_with_full_stdout(path, ["-h"], timeout),
+            _run_readelf_with_full_stdout(path, ["-l"], timeout),
+            _run_readelf_with_full_stdout(path, ["-d"], timeout),
+            _run_readelf_with_full_stdout(path, ["-s"], timeout),
+            _run_readelf_with_full_stdout(path, ["-n"], timeout),
         )
         return _checksec_from_parts(
             session_id=session.session_id if session else session_id,
@@ -884,6 +918,13 @@ async def gdb_checksec(
             symbols=symbols,
             notes=notes,
             output=output,
+            full_stdout={
+                "header": header_stdout,
+                "program_headers": program_headers_stdout,
+                "dynamic": dynamic_stdout,
+                "symbols": symbols_stdout,
+                "notes": notes_stdout,
+            },
         )
     except Exception as exc:
         return _error(exc)
@@ -901,12 +942,13 @@ async def gdb_elf_info(
     try:
         profile = "raw" if include_raw else _require_output_profile(output)
         path, session = await _resolve_elf_file(session_id=session_id, file_path=file_path)
-        bundle = await collect_elf_bundle(path, timeout)
+        bundle, full_stdout = await collect_elf_bundle_with_stdout(path, timeout)
         return _elf_info_from_bundle(
             session_id=session.session_id if session else session_id,
             file_path=path,
             bundle=bundle,
             profile=profile,
+            full_stdout=full_stdout,
         )
     except Exception as exc:
         return _error(exc)
@@ -963,6 +1005,7 @@ async def gdb_symbols(
             default_page_size=limit,
             max_page_size=1_000,
             cursor_scope=f"session:{session_id}:symbols:{kind}:{query}",
+            snapshot=f"{session.pagination_version}:{snapshot_fingerprint(all_symbols)}",
         )
         payload = {
             **payload,
@@ -1012,15 +1055,15 @@ async def gdb_got(
         path, session = await _resolve_elf_file(session_id=session_id, file_path=file_path)
         if session is None and session_id is not None:
             session = await manager.get(session_id)
-        relocations_result, checksec = await asyncio.gather(
-            _run_readelf(path, ["-r"], timeout),
+        (relocations_result, relocations_stdout), checksec = await asyncio.gather(
+            _run_readelf_with_full_stdout(path, ["-r"], timeout),
             gdb_checksec(
                 session_id=session.session_id if session else None,
                 file_path=path,
                 output="raw" if output == "raw" else "summary",
             ),
         )
-        relocations = _parse_readelf_relocations(str(relocations_result.get("stdout") or ""))
+        relocations = _parse_readelf_relocations(relocations_stdout)
         if query:
             lowered = query.lower()
             relocations = [
@@ -1141,7 +1184,7 @@ async def gdb_binary_summary(
         path, session = await _resolve_elf_file(session_id=session_id, file_path=file_path)
         if session is None and session_id is not None:
             session = await manager.get(session_id)
-        bundle = await collect_elf_bundle(path, timeout)
+        bundle, full_stdout = await collect_elf_bundle_with_stdout(path, timeout)
         resolved_session_id = session.session_id if session else session_id
         checksec_profile = "raw" if output == "raw" else "structured"
         checksec = _checksec_from_parts(
@@ -1153,12 +1196,14 @@ async def gdb_binary_summary(
             symbols=bundle["symbols"],
             notes=bundle["notes"],
             output=checksec_profile,
+            full_stdout=full_stdout,
         )
         elf_info = _elf_info_from_bundle(
             session_id=resolved_session_id,
             file_path=path,
             bundle=bundle,
             profile=checksec_profile,
+            full_stdout=full_stdout,
         )
         vmmap: dict[str, Any] | None = None
         piebase: dict[str, Any] | None = None
@@ -1166,7 +1211,12 @@ async def gdb_binary_summary(
         mapping_summary: dict[str, int] = {}
         if session is not None:
             vmmap_raw, mappings = await _structured_mappings(session)
-            vmmap = _build_vmmap_payload(session.session_id, vmmap_raw, mappings)
+            vmmap = _build_vmmap_payload(
+                session.session_id,
+                vmmap_raw,
+                mappings,
+                pagination_version=session.pagination_version,
+            )
             piebase = _piebase_from_mappings(session, vmmap_raw, mappings)
             for mapping in vmmap.get("mappings", []) if isinstance(vmmap, dict) else []:
                 if not isinstance(mapping, dict):

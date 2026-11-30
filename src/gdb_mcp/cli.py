@@ -33,6 +33,11 @@ def _add_proxy_options(parser: argparse.ArgumentParser) -> None:
         help="Connect to an existing Streamable HTTP backend instead of spawning one",
     )
     parser.add_argument(
+        "--http-auth-token",
+        default=os.getenv("GDB_MCP_HTTP_AUTH_TOKEN"),
+        help="Bearer token for Streamable HTTP --backend-url; prefer GDB_MCP_HTTP_AUTH_TOKEN",
+    )
+    parser.add_argument(
         "--backend-command",
         default=os.getenv("GDB_MCP_BACKEND_COMMAND"),
         help=(
@@ -409,6 +414,10 @@ def _has_server_flags(args: argparse.Namespace, raw_argv: Sequence[str]) -> list
         item.startswith("--backend-url=") for item in raw_argv
     ):
         found.append("--backend-url")
+    if "--http-auth-token" in raw_argv or any(
+        item.startswith("--http-auth-token=") for item in raw_argv
+    ):
+        found.append("--http-auth-token")
     if "--backend-command" in raw_argv or any(
         item.startswith("--backend-command=") for item in raw_argv
     ):
@@ -500,11 +509,18 @@ def _run_serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
             command_args.append("--progress")
 
     backend_env = _backend_subprocess_env() or {}
-    backend_env["GDB_MCP_TOOL_PROFILE"] = selection.profile.canonical_name
+    if selection.profile_explicit:
+        backend_env["GDB_MCP_TOOL_PROFILE"] = selection.profile.canonical_name
+    else:
+        backend_env.pop("GDB_MCP_TOOL_PROFILE", None)
     if selection.include_tools:
         backend_env["GDB_MCP_TOOLS"] = ",".join(selection.include_tools)
+    else:
+        backend_env.pop("GDB_MCP_TOOLS", None)
     if selection.exclude_tools:
         backend_env["GDB_MCP_EXCLUDE_TOOLS"] = ",".join(selection.exclude_tools)
+    else:
+        backend_env.pop("GDB_MCP_EXCLUDE_TOOLS", None)
     if enable_progress:
         backend_env["GDB_MCP_PROGRESS"] = "1"
     if args.log_level is not None:
@@ -516,6 +532,7 @@ def _run_serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
         env=backend_env,
         cwd=args.backend_cwd,
         url=args.backend_url,
+        http_auth_token=args.http_auth_token,
         startup_timeout=startup_timeout,
         tool_profile=selection.profile.canonical_name,
         tool_profile_explicit=selection.profile_explicit,

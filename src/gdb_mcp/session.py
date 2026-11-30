@@ -401,7 +401,8 @@ class GdbSession:
             self.state = "ready"
             return self.describe()
         except BaseException:
-            await self.close()
+            with CancelScope(shield=True):
+                await self.close()
             raise
 
     async def connect_gdbserver(
@@ -1125,9 +1126,10 @@ class SessionManager:
         try:
             await session.start(startup_timeout=startup_timeout)
         except BaseException:
-            await session.close()
-            async with self._lock:
-                self._creating -= 1
+            with CancelScope(shield=True):
+                await session.close()
+                async with self._lock:
+                    self._creating -= 1
             raise
         async with self._lock:
             self._creating -= 1
@@ -1246,7 +1248,8 @@ async def launch_gdbserver(
         )
     except BaseException:
         if process.returncode is None:
-            await terminate_process_group(process, process.pid, timeout=2.0)
+            with CancelScope(shield=True):
+                await terminate_process_group(process, process.pid, timeout=2.0)
         raise
 
 

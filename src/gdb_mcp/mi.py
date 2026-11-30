@@ -179,19 +179,50 @@ class _Parser:
         if char == '"':
             return self.parse_c_string()
         if char == "{":
-            self.depth += 1
-            if self.depth > self.max_depth:
-                raise self.error("maximum MI nesting depth exceeded")
-            try:
-                self.pos += 1
-                value = self.parse_results(stop_chars="}")
-                self.expect("}")
-                return value
-            finally:
-                self.depth -= 1
+            return self.parse_tuple()
         if char == "[":
             return self.parse_list()
         return self.parse_bare()
+
+    def parse_tuple(self) -> dict[str, Any] | list[Any]:
+        self.depth += 1
+        if self.depth > self.max_depth:
+            raise self.error("maximum MI nesting depth exceeded")
+        try:
+            self.expect("{")
+            if self.peek_or_none() == "}":
+                self.pos += 1
+                return {}
+
+            items: list[Any] = []
+            results: dict[str, Any] = {}
+            saw_result = False
+            saw_value = False
+
+            first = True
+            while not self.at_end() and self.peek() != "}":
+                if not first:
+                    self.expect(",")
+                first = False
+
+                if self.next_value_is_result():
+                    saw_result = True
+                    key = self.parse_identifier()
+                    self.expect("=")
+                    results[key] = self.parse_value()
+                else:
+                    saw_value = True
+                    items.append(self.parse_value())
+
+            self.expect("}")
+            if saw_result and not saw_value:
+                return results
+            if saw_value and not saw_result:
+                return items
+            items.extend({key: value} for key, value in results.items())
+            return items
+        finally:
+            self.depth -= 1
 
     def parse_list(self) -> list[Any] | dict[str, Any]:
         self.depth += 1
