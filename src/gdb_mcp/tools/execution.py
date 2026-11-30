@@ -168,6 +168,22 @@ async def gdb_attach(
         return _error(exc)
 
 
+def _core_path_needs_quoting(core_path: str) -> bool:
+    """Return True if core_path contains characters that GDB >= 16 tokenizes."""
+    return any(char in core_path for char in (" ", "\t", '"', "'", "\\"))
+
+
+def _is_literal_quote_core_error(payload: dict[str, Any], core_path: str) -> bool:
+    """Detect GDB <= 15 treating quoted `target core` paths literally."""
+    if payload.get("ok"):
+        return False
+    results = payload.get("results")
+    msg = str(results.get("msg") or "") if isinstance(results, dict) else ""
+    if not msg:
+        msg = str(payload.get("log") or "")
+    return f'"{core_path}"' in msg
+
+
 async def gdb_load_core(
     core_path: str,
     session_id: str | None = None,
@@ -202,11 +218,24 @@ async def gdb_load_core(
                 startup_timeout=timeout,
             )
             created_session = True
-        result = await session.execute(
-            f"target core {c_escape(core_path)}",
-            timeout=timeout,
+        needs_quoting = _core_path_needs_quoting(core_path)
+        command = (
+            f"target core {c_escape(core_path)}"
+            if needs_quoting
+            else f"target core {core_path}"
         )
+        result = await session.execute(command, timeout=timeout)
         payload = _result(session, result)
+        if (
+            needs_quoting
+            and _is_literal_quote_core_error(payload, core_path)
+            and not any(char in core_path for char in ('"', "\\"))
+        ):
+            result = await session.execute(
+                f"target core {core_path}",
+                timeout=timeout,
+            )
+            payload = _result(session, result)
         if not payload["ok"] and created_session:
             await manager.close(session.session_id)
             return {

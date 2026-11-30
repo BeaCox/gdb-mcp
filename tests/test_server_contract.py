@@ -1139,7 +1139,7 @@ class ServerContractTests(unittest.TestCase):
 
             commands = log_path.read_text(encoding="utf-8")
             self.assertIn("-target-attach 1234", commands)
-            self.assertIn('target core \\"/tmp/core.sample\\"', commands)
+            self.assertIn("target core /tmp/core.sample", commands)
             self.assertIn("signal 0", commands)
             self.assertIn('-data-evaluate-expression "value + 1"', commands)
             self.assertIn('print value + 1', commands)
@@ -1576,6 +1576,89 @@ class ServerContractTests(unittest.TestCase):
         self.assertTrue(got["ok"], got)
         self.assertEqual(got["all_entry_count"], 1)
         self.assertEqual(got["entries"][0]["symbol"], "target_sym")
+
+    def test_load_core_retries_unquoted_when_gdb_treats_quotes_literally(self) -> None:
+        asyncio.run(self._test_load_core_retries_unquoted_when_gdb_treats_quotes_literally())
+
+    async def _test_load_core_retries_unquoted_when_gdb_treats_quotes_literally(self) -> None:
+        fake_gdb = Path(__file__).parent / "fixtures" / "fake_gdb.py"
+        fake_gdb.chmod(0o755)
+        session = await manager.create(gdb_path=str(fake_gdb))
+        try:
+            dispatched: list[str] = []
+
+            async def fake_execute_literal_quote_error(
+                command: str,
+                timeout: float = 15.0,
+            ) -> CommandResult:
+                del timeout
+                dispatched.append(command)
+                if command.startswith('target core "'):
+                    return CommandResult(
+                        command=command,
+                        records=[],
+                        result_record=MIRecord(
+                            kind="result",
+                            raw="^error",
+                            record_class="error",
+                            results={
+                                "msg": (
+                                    '/tmp/work/"/tmp/core with spaces": '
+                                    "No such file or directory."
+                                )
+                            },
+                        ),
+                    )
+                return CommandResult(
+                    command=command,
+                    records=[],
+                    result_record=MIRecord(kind="result", raw="^done", record_class="done"),
+                )
+
+            with patch.object(session, "execute", side_effect=fake_execute_literal_quote_error):
+                loaded = await gdb_load_core(
+                    "/tmp/core with spaces",
+                    session_id=session.session_id,
+                )
+            self.assertTrue(loaded["ok"], loaded)
+            self.assertEqual(
+                dispatched,
+                [
+                    'target core "/tmp/core with spaces"',
+                    "target core /tmp/core with spaces",
+                ],
+            )
+
+            dispatched.clear()
+
+            async def fake_execute_missing_file(
+                command: str,
+                timeout: float = 15.0,
+            ) -> CommandResult:
+                del timeout
+                dispatched.append(command)
+                return CommandResult(
+                    command=command,
+                    records=[],
+                    result_record=MIRecord(
+                        kind="result",
+                        raw="^error",
+                        record_class="error",
+                        results={
+                            "msg": "/tmp/core with spaces: No such file or directory."
+                        },
+                    ),
+                )
+
+            with patch.object(session, "execute", side_effect=fake_execute_missing_file):
+                missing = await gdb_load_core(
+                    "/tmp/core with spaces",
+                    session_id=session.session_id,
+                )
+            self.assertFalse(missing["ok"], missing)
+            self.assertEqual(dispatched, ['target core "/tmp/core with spaces"'])
+        finally:
+            await manager.close_all()
 
 
 if __name__ == "__main__":

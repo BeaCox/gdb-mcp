@@ -565,6 +565,22 @@ class GdbSessionSmokeTests(unittest.TestCase):
             finally:
                 await gdb_close_session(session_id)
 
+            spaced_core = Path(tmp) / "core with spaces.sample"
+            await asyncio.to_thread(shutil.copy2, core, spaced_core)
+            spaced_loaded = await gdb_load_core(
+                str(spaced_core),
+                program=str(binary),
+                timeout=10.0,
+            )
+            self.assertTrue(spaced_loaded["ok"], spaced_loaded)
+            spaced_session_id = spaced_loaded["session"]["session_id"]
+            try:
+                spaced_eval = await gdb_eval_expression(spaced_session_id, "marker")
+                self.assertTrue(spaced_eval["ok"], spaced_eval)
+                self.assertEqual(spaced_eval["results"]["value"], "1234")
+            finally:
+                await gdb_close_session(spaced_session_id)
+
     def test_regression_fixes_live_gdb_smoke(self) -> None:
         if shutil.which("cc") is None:
             self.skipTest("cc is not available")
